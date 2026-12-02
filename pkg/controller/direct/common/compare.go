@@ -382,7 +382,14 @@ func MergeUnsetFields(desired, actual reflect.Value) {
 var deterministicJSON = protojson.MarshalOptions{}
 
 type compareConfig struct {
-	fineGrained           bool
+	fineGrained bool
+
+	// List-ordering mode (mutually exclusive; default treats all lists as ordered).
+	// Ordered lists preserve element order and MUST NOT be sorted; unordered lists
+	// are order-insensitive and can be deterministically sorted before diffing:
+	//   - hasSortAllListFields: all lists are unordered (all sorted).
+	//   - hasUnorderedListPaths / unorderedListPaths: only listed paths are unordered (sorted); all others stay ordered (unsorted).
+	//   - hasOrderedListPaths / orderedListPaths: only listed paths stay ordered (unsorted); all other lists are unordered (sorted).
 	hasSortAllListFields  bool
 	hasUnorderedListPaths bool
 	hasOrderedListPaths   bool
@@ -417,6 +424,10 @@ func WithSortAllListFields() CompareOption {
 func WithUnorderedListPaths(paths ...string) CompareOption {
 	return func(c *compareConfig) {
 		c.hasUnorderedListPaths = true
+		if len(paths) == 0 {
+			c.emptyPathErr = true
+			return
+		}
 		if c.unorderedListPaths == nil {
 			c.unorderedListPaths = sets.New[string]()
 		}
@@ -436,6 +447,10 @@ func WithUnorderedListPaths(paths ...string) CompareOption {
 func WithOrderedListPaths(paths ...string) CompareOption {
 	return func(c *compareConfig) {
 		c.hasOrderedListPaths = true
+		if len(paths) == 0 {
+			c.emptyPathErr = true
+			return
+		}
 		if c.orderedListPaths == nil {
 			c.orderedListPaths = sets.New[string]()
 		}
@@ -454,7 +469,7 @@ func (c *compareConfig) validate() error {
 		return nil
 	}
 	if c.emptyPathErr {
-		return fmt.Errorf("list path in CompareOption cannot be empty")
+		return fmt.Errorf("list paths in CompareOption cannot be empty")
 	}
 	modes := 0
 	if c.hasSortAllListFields {
@@ -488,7 +503,7 @@ func (c *compareConfig) shouldSortList(path string) bool {
 	return false
 }
 
-func (c *compareConfig) needsListTraversal() bool {
+func (c *compareConfig) needsListSorting() bool {
 	if c == nil {
 		return false
 	}
@@ -501,7 +516,7 @@ func SortRepeatedFields(msg protoreflect.Message) {
 }
 
 func sortRepeatedFields(msg protoreflect.Message, prefix string, cfg *compareConfig) {
-	if msg == nil || !msg.IsValid() || !cfg.needsListTraversal() {
+	if msg == nil || !msg.IsValid() {
 		return
 	}
 	msg.Range(func(fd protoreflect.FieldDescriptor, val protoreflect.Value) bool {
@@ -655,11 +670,12 @@ func mergeUnsetMapFieldsWith(desired, actual reflect.Value, mergeElem func(desir
 	}
 }
 
-// restoreUnorderedLists walks target (built with ordered slice-element merging) and source
-// (built with atomic slices) and replaces any repeated field whose proto path is unordered
-// according to cfg with the unmerged list from source.
-func restoreUnorderedLists(target, source protoreflect.Message, prefix string, cfg *compareConfig) {
-	if target == nil || !target.IsValid() || source == nil || !source.IsValid() {
+// restoreUnorderedLists walks target (built with ordered slice-element merging) and desiredProto
+// (unmerged proto from input desiredKRMSpec) and replaces any repeated field whose proto path is unordered
+// according to cfg with desiredProto's unmerged list when that list was populated in desiredKRMSpec.
+// Lists omitted (nil) or explicitly empty in desiredKRMSpec are left untouched on target.
+func restoreUnorderedLists(target, desiredProto protoreflect.Message, prefix string, cfg *compareConfig) {
+	if target == nil || !target.IsValid() || desiredProto == nil || !desiredProto.IsValid() {
 		return
 	}
 	fields := target.Descriptor().Fields()
@@ -669,12 +685,14 @@ func restoreUnorderedLists(target, source protoreflect.Message, prefix string, c
 
 		if fd.IsList() {
 			if cfg.shouldSortList(path) {
-				copyProtoListField(target, source, fd)
+				if desiredProto.Has(fd) {
+					copyProtoListField(target, desiredProto, fd)
+				}
 				continue
 			}
-			if fd.Kind() == protoreflect.MessageKind && target.Has(fd) && source.Has(fd) {
+			if fd.Kind() == protoreflect.MessageKind && target.Has(fd) && desiredProto.Has(fd) {
 				tList := target.Get(fd).List()
-				sList := source.Get(fd).List()
+				sList := desiredProto.Get(fd).List()
 				for j := 0; j < tList.Len() && j < sList.Len(); j++ {
 					restoreUnorderedLists(tList.Get(j).Message(), sList.Get(j).Message(), path, cfg)
 				}
@@ -683,9 +701,9 @@ func restoreUnorderedLists(target, source protoreflect.Message, prefix string, c
 		}
 
 		if fd.IsMap() {
-			if fd.MapValue().Kind() == protoreflect.MessageKind && target.Has(fd) && source.Has(fd) {
+			if fd.MapValue().Kind() == protoreflect.MessageKind && target.Has(fd) && desiredProto.Has(fd) {
 				tMap := target.Get(fd).Map()
-				sMap := source.Get(fd).Map()
+				sMap := desiredProto.Get(fd).Map()
 				tMap.Range(func(k protoreflect.MapKey, tVal protoreflect.Value) bool {
 					if sMap.Has(k) {
 						restoreUnorderedLists(tVal.Message(), sMap.Get(k).Message(), path, cfg)
@@ -696,8 +714,8 @@ func restoreUnorderedLists(target, source protoreflect.Message, prefix string, c
 			continue
 		}
 
-		if fd.Kind() == protoreflect.MessageKind && target.Has(fd) && source.Has(fd) {
-			restoreUnorderedLists(target.Get(fd).Message(), source.Get(fd).Message(), path, cfg)
+		if fd.Kind() == protoreflect.MessageKind && target.Has(fd) && desiredProto.Has(fd) {
+			restoreUnorderedLists(target.Get(fd).Message(), desiredProto.Get(fd).Message(), path, cfg)
 		}
 	}
 }
@@ -861,8 +879,8 @@ type SpecDiffResult[ProtoT proto.Message] struct {
 	Diff      *structuredreporting.Diff
 	FieldMask *fieldmaskpb.FieldMask
 
-	// MergedDesired holds desiredKRM merged with omitted server defaults (preserving
-	// original slice ordering and raw oneof selections). Callers should send raw
+	// MergedDesired holds desiredKRMSpec merged with omitted server defaults (preserving
+	// original slice ordering and chosen oneof selections). Callers should send unmerged
 	// desired by default when using fine-grained FieldMasks, and only send
 	// MergedDesired when the API requires full sub-trees, top-level UpdateMasks,
 	// no UpdateMask, or server-computed/output-only values in the update payload.
@@ -1066,36 +1084,60 @@ func fieldHasChangedAt(ctx context.Context, fieldPath string, desired protorefle
 }
 
 // CompareSpecifiedSpec executes the specified-field-only spec comparison pipeline:
-//  1. actualProto -> actualKRM (specFromProto)
-//  2. Clone desiredKRM to mergedDesiredKRM (preserving explicit empty slices/maps) and merge
-//     omitted fields from actualKRM (maps always merge inner defaults; ordered lists merge
-//     inner defaults via best-effort sliceElemHasNoConflicts; unordered lists stay atomic)
-//  3. Specs -> Protos (specToProto for rawDesired, mergedDesiredKRM, and actualKRM), restoring
-//     raw desired oneof selections via preserveDesiredOneofs
-//  4. Clone MergedDesired, then optional normalize callback & configurable list sorting (off by default)
-//  5. DiffForFields (top-level by default, or subfield paths with WithFineGrained)
+//  1. Convert actualProto -> actualKRMSpec -> actualProtoMasked:
+//     - actualProto -> actualKRMSpec (via specFromProto)
+//     - actualKRMSpec -> actualProtoMasked (via specToProto, masking output-only and unmapped fields)
+//  2. Preserve original input in desiredProto:
+//     - Convert desiredKRMSpec -> desiredProto (via specToProto) before merging.
+//  3. Build mergedDesiredKRMSpec from desiredKRMSpec and actualKRMSpec:
+//     - Clone desiredKRMSpec -> mergedDesiredKRMSpec (retaining explicit non-nil empty slices/maps).
+//     - Merge omitted fields from actualKRMSpec into mergedDesiredKRMSpec (maps always merge inner defaults):
+//     * WithSortAllListFields: all lists are unordered, so keep non-nil slices atomic via
+//     mergeUnsetFieldsAtomicSlices (unordered lists lack positional identity or keys for matching entries).
+//     * Default or mixed list mode (WithUnorderedListPaths / WithOrderedListPaths): merge inner
+//     defaults on non-conflicting slice elements via mergeUnsetFieldsGreenfield (best-effort
+//     sliceElemHasNoConflicts). Because mergeUnsetFieldsGreenfield has no proto-path awareness, in mixed
+//     mode it also merges unordered lists; Step 4 restores those unordered paths to keep them atomic.
+//  4. Build mergedDesiredProto from mergedDesiredKRMSpec and fix up merge conflicts against desiredProto:
+//     - Convert mergedDesiredKRMSpec -> mergedDesiredProto (via specToProto).
+//     - In mixed list mode (WithUnorderedListPaths / WithOrderedListPaths), reset populated
+//     unordered lists back to desiredProto via restoreUnorderedLists so they stay atomic.
+//     - Keep desiredProto's chosen oneof branches via preserveDesiredOneofs (clearing sibling
+//     oneof branches copied from actualKRMSpec in Step 3).
+//  5. Prepare diff inputs without mutating mergedDesiredProto:
+//     - Clone mergedDesiredProto -> desiredProtoForDiff.
+//     - Run optional normalizeProtoForDiff on desiredProtoForDiff and actualProtoMasked.
+//     - Sort configured unordered lists on desiredProtoForDiff and actualProtoMasked (off by default).
+//  6. Diff desiredProtoForDiff vs. actualProtoMasked (DiffForFields: top-level by default, or subfield
+//     paths with WithFineGrained).
 //
 // Note on sliceElemHasNoConflicts (best-effort heuristic):
 //   - False negative: modifying any non-key field on an existing slice element skips merging
 //     omitted defaults for that element.
 //   - False positive: distinct elements agreeing on all non-nil fields in desired[i] will
 //     merge actual[i]'s omitted fields.
-//   - TODO: sliceElemHasNoConflicts runs in Step 2 before Step 4's normalize, so URL/reference
-//     canonicalization performed only in normalize is not visible during the conflict check.
+//   - TODO: sliceElemHasNoConflicts runs in Step 3 before Step 5's normalizeProtoForDiff, so URL/reference
+//     canonicalization performed only in normalizeProtoForDiff (e.g. project ID vs. project number, or
+//     short name vs. full selfLink) is not visible during the conflict check. If an ordered list element
+//     has such a non-canonical field AND omits a sibling subfield that GCP populates with a server default,
+//     Step 3 will treat the element as conflicting, skip merging the server default, and produce a spurious
+//     diff even on steady-state re-reconciliation (with zero user edits). Catch via real-GCP tests and
+//     handle per controller (by canonicalizing the KRM reference or actualProto before calling CompareSpecifiedSpec)
+//     until a proto-level post-normalization merge is needed.
 //
-// Callers should send raw desired by default when using fine-grained FieldMasks, and only send
-// SpecDiffResult.MergedDesired when the API requires full sub-trees, top-level UpdateMasks,
-// no UpdateMask, or server-computed/output-only values in the update payload (using
-// resource-specific key matching if a mutated list element needs defaults preserved).
+// Callers should send unmerged desired (Spec_ToProto(desiredKRMSpec)) by default when using fine-grained
+// FieldMasks, and only send SpecDiffResult.MergedDesired when the API requires full sub-trees,
+// top-level UpdateMasks, no UpdateMask, or server-computed/output-only values in the update payload
+// (using resource-specific key matching if a mutated list element needs defaults preserved).
 func CompareSpecifiedSpec[SpecType any, ProtoT interface {
 	proto.Message
 }](
 	ctx context.Context,
-	desiredKRM *SpecType,
+	desiredKRMSpec *SpecType,
 	actualProto ProtoT,
 	specFromProto func(mapCtx *direct.MapContext, in ProtoT) *SpecType,
 	specToProto func(mapCtx *direct.MapContext, in *SpecType) ProtoT,
-	normalize func(ctx context.Context, pb ProtoT) error,
+	normalizeProtoForDiff func(ctx context.Context, pb ProtoT) error,
 	opts ...CompareOption,
 ) (*SpecDiffResult[ProtoT], error) {
 	cfg := &compareConfig{}
@@ -1110,85 +1152,85 @@ func CompareSpecifiedSpec[SpecType any, ProtoT interface {
 
 	mapCtx := &direct.MapContext{}
 
-	// Step 1: actualProto -> actualKRM (Spec_FromProto)
-	actualKRM := specFromProto(mapCtx, actualProto)
+	// Step 1: Convert actualProto -> actualKRMSpec -> actualProtoMasked:
+	//   - actualProto -> actualKRMSpec (Spec_FromProto)
+	//   - actualKRMSpec -> actualProtoMasked (Spec_ToProto, masking output-only/unmapped fields)
+	actualKRMSpec := specFromProto(mapCtx, actualProto)
+	if err := mapCtx.Err(); err != nil {
+		return nil, err
+	}
+	actualProtoMasked := specToProto(mapCtx, actualKRMSpec)
 	if err := mapCtx.Err(); err != nil {
 		return nil, err
 	}
 
-	// Step 2: Clone desiredKRM -> mergedDesiredKRM and merge omitted fields
-	mergedDesiredKRM, err := cloneKRMSpec(desiredKRM)
+	// Step 2: Preserve original input in desiredProto:
+	//   - Convert desiredKRMSpec -> desiredProto before merging
+	desiredProto := specToProto(mapCtx, desiredKRMSpec)
+	if err := mapCtx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Step 3: Build mergedDesiredKRMSpec from desiredKRMSpec and actualKRMSpec:
+	//   - Clone desiredKRMSpec -> mergedDesiredKRMSpec
+	//   - Merge omitted fields from actualKRMSpec into mergedDesiredKRMSpec:
+	//     * WithSortAllListFields -> atomic slices (all lists are unordered)
+	//     * Otherwise -> merge inner slice defaults via mergeUnsetFieldsGreenfield (in mixed mode,
+	//       unordered lists also get merged here and are restored to atomic in Step 4)
+	mergedDesiredKRMSpec, err := cloneKRMSpec(desiredKRMSpec)
 	if err != nil {
 		return nil, err
 	}
 
-	var desiredProtoMasked ProtoT
-	switch {
-	case cfg.hasSortAllListFields:
-		mergeUnsetFieldsAtomicSlices(reflect.ValueOf(mergedDesiredKRM), reflect.ValueOf(actualKRM))
-		desiredProtoMasked = specToProto(mapCtx, mergedDesiredKRM)
-	case cfg.hasUnorderedListPaths || cfg.hasOrderedListPaths:
-		atomicDesiredKRM, err := cloneKRMSpec(desiredKRM)
-		if err != nil {
-			return nil, err
-		}
-		mergeUnsetFieldsGreenfield(reflect.ValueOf(mergedDesiredKRM), reflect.ValueOf(actualKRM))
-		mergeUnsetFieldsAtomicSlices(reflect.ValueOf(atomicDesiredKRM), reflect.ValueOf(actualKRM))
-
-		desiredProtoMasked = specToProto(mapCtx, mergedDesiredKRM)
-		if err := mapCtx.Err(); err != nil {
-			return nil, err
-		}
-		protoNoSliceMerge := specToProto(mapCtx, atomicDesiredKRM)
-		if err := mapCtx.Err(); err != nil {
-			return nil, err
-		}
-		restoreUnorderedLists(protoReflectOrNil(desiredProtoMasked), protoReflectOrNil(protoNoSliceMerge), "", cfg)
-	default:
-		mergeUnsetFieldsGreenfield(reflect.ValueOf(mergedDesiredKRM), reflect.ValueOf(actualKRM))
-		desiredProtoMasked = specToProto(mapCtx, mergedDesiredKRM)
+	if cfg.hasSortAllListFields {
+		mergeUnsetFieldsAtomicSlices(reflect.ValueOf(mergedDesiredKRMSpec), reflect.ValueOf(actualKRMSpec))
+	} else {
+		mergeUnsetFieldsGreenfield(reflect.ValueOf(mergedDesiredKRMSpec), reflect.ValueOf(actualKRMSpec))
 	}
+
+	// Step 4: Build mergedDesiredProto from mergedDesiredKRMSpec and fix up merge conflicts against desiredProto:
+	//   - Convert mergedDesiredKRMSpec -> mergedDesiredProto (Spec_ToProto)
+	//   - Reset populated unordered lists back to desiredProto (in mixed list mode)
+	//   - Keep desiredProto's chosen oneof selections
+	mergedDesiredProto := specToProto(mapCtx, mergedDesiredKRMSpec)
 	if err := mapCtx.Err(); err != nil {
 		return nil, err
 	}
-
-	// Step 3: Spec_ToProto & preserve desired oneof selections
-	rawDesiredProto := specToProto(mapCtx, desiredKRM)
-	if err := mapCtx.Err(); err != nil {
-		return nil, err
+	if cfg.hasUnorderedListPaths || cfg.hasOrderedListPaths {
+		restoreUnorderedLists(protoReflectOrNil(mergedDesiredProto), protoReflectOrNil(desiredProto), "", cfg)
 	}
-	preserveDesiredOneofs(protoReflectOrNil(rawDesiredProto), protoReflectOrNil(desiredProtoMasked))
+	preserveDesiredOneofs(protoReflectOrNil(desiredProto), protoReflectOrNil(mergedDesiredProto))
 
-	actualProtoMasked := specToProto(mapCtx, actualKRM)
-	if err := mapCtx.Err(); err != nil {
-		return nil, err
-	}
-
-	// Step 4: Clone MergedDesired, then normalize & sort configured unordered lists
-	var mergedDesiredProto ProtoT
-	if !isNilProto(desiredProtoMasked) {
-		mergedDesiredProto = proto.Clone(desiredProtoMasked).(ProtoT)
+	// Step 5: Prepare diff inputs without mutating mergedDesiredProto:
+	//   - Clone mergedDesiredProto -> desiredProtoForDiff
+	//   - Run optional normalizeProtoForDiff
+	//   - Sort configured unordered lists
+	var desiredProtoForDiff ProtoT
+	if !isNilProto(mergedDesiredProto) {
+		desiredProtoForDiff = proto.Clone(mergedDesiredProto).(ProtoT)
 	}
 
-	if normalize != nil {
-		if !isNilProto(desiredProtoMasked) {
-			if err := normalize(ctx, desiredProtoMasked); err != nil {
+	if normalizeProtoForDiff != nil {
+		if !isNilProto(desiredProtoForDiff) {
+			if err := normalizeProtoForDiff(ctx, desiredProtoForDiff); err != nil {
 				return nil, err
 			}
 		}
 		if !isNilProto(actualProtoMasked) {
-			if err := normalize(ctx, actualProtoMasked); err != nil {
+			if err := normalizeProtoForDiff(ctx, actualProtoMasked); err != nil {
 				return nil, err
 			}
 		}
 	}
-	sortRepeatedFields(protoReflectOrNil(desiredProtoMasked), "", cfg)
-	sortRepeatedFields(protoReflectOrNil(actualProtoMasked), "", cfg)
+	if cfg.needsListSorting() {
+		sortRepeatedFields(protoReflectOrNil(desiredProtoForDiff), "", cfg)
+		sortRepeatedFields(protoReflectOrNil(actualProtoMasked), "", cfg)
+	}
 
-	// Step 5: Diff & FieldMask Generation (DiffForFields)
+	// Step 6: Diff & FieldMask Generation (DiffForFields)
 	diff, fieldMask, err := DiffForFields(
 		ctx,
-		protoReflectOrNil(desiredProtoMasked),
+		protoReflectOrNil(desiredProtoForDiff),
 		protoReflectOrNil(actualProtoMasked),
 		cfg.fineGrained,
 	)
@@ -1210,15 +1252,15 @@ func CompareSpecifiedSpecAndLabels[SpecType any, ProtoT interface {
 }](
 	ctx context.Context,
 	u *unstructured.Unstructured,
-	desiredKRM *SpecType,
+	desiredKRMSpec *SpecType,
 	actualProto ProtoT,
 	labelsFieldName string,
 	specFromProto func(mapCtx *direct.MapContext, in ProtoT) *SpecType,
 	specToProto func(mapCtx *direct.MapContext, in *SpecType) ProtoT,
-	normalize func(ctx context.Context, pb ProtoT) error,
+	normalizeProtoForDiff func(ctx context.Context, pb ProtoT) error,
 	opts ...CompareOption,
 ) (*SpecDiffResult[ProtoT], error) {
-	diffRes, err := CompareSpecifiedSpec(ctx, desiredKRM, actualProto, specFromProto, specToProto, normalize, opts...)
+	diffRes, err := CompareSpecifiedSpec(ctx, desiredKRMSpec, actualProto, specFromProto, specToProto, normalizeProtoForDiff, opts...)
 	if err != nil {
 		return nil, err
 	}

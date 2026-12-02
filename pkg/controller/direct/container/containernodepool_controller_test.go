@@ -1051,3 +1051,64 @@ func TestContainerNodePool_Update_Gvnic(t *testing.T) {
 		t.Errorf("expected diffRes to be empty after removing updatePaths, got %v", diffRes.FieldMask.GetPaths())
 	}
 }
+
+func TestContainerNodePool_Update_AutoscalingNormalize(t *testing.T) {
+	ctx := context.Background()
+
+	desiredKRM := &krm.ContainerNodePool{
+		Spec: krm.ContainerNodePoolSpec{
+			Autoscaling: &krm.NodePoolAutoscaling{
+				MinNodeCount: direct.PtrTo(int32(2)),
+				MaxNodeCount: direct.PtrTo(int32(5)),
+			},
+		},
+	}
+
+	actualProto := &pb.NodePool{
+		Autoscaling: &pb.NodePoolAutoscaling{
+			Enabled:      true,
+			MinNodeCount: 1,
+			MaxNodeCount: 5,
+		},
+	}
+
+	adapter := &nodePoolAdapter{
+		id: &krm.ContainerNodePoolIdentity{
+			Project:  "test-project",
+			Location: "us-central1-a",
+			Cluster:  "test-cluster",
+			NodePool: "test-pool",
+		},
+		desiredKRM: desiredKRM,
+		actual:     actualProto,
+	}
+
+	diffRes, err := common.CompareSpecifiedSpec(
+		ctx,
+		&desiredKRM.Spec,
+		actualProto,
+		ContainerNodePoolSpec_FromProto,
+		ContainerNodePoolSpec_ToProto,
+		adapter.normalizeNodePool,
+		common.WithFineGrained(),
+		common.WithSortAllListFields(),
+	)
+	if err != nil {
+		t.Fatalf("unexpected error comparing specs: %v", err)
+	}
+	if !diffRes.HasPathWithPrefix("autoscaling") {
+		t.Fatalf("expected diff on autoscaling, got paths: %v", diffRes.FieldMask.GetPaths())
+	}
+
+	mergedDesired := diffRes.MergedDesired
+	if err := adapter.normalizeNodePool(ctx, mergedDesired); err != nil {
+		t.Fatalf("unexpected error normalizing mergedDesired: %v", err)
+	}
+	if !mergedDesired.GetAutoscaling().GetEnabled() {
+		t.Errorf("expected mergedDesired.Autoscaling.Enabled to be true after normalizeNodePool, got false")
+	}
+	if mergedDesired.GetAutoscaling().GetMinNodeCount() != 2 || mergedDesired.GetAutoscaling().GetMaxNodeCount() != 5 {
+		t.Errorf("expected mergedDesired.Autoscaling min=2, max=5, got min=%d, max=%d",
+			mergedDesired.GetAutoscaling().GetMinNodeCount(), mergedDesired.GetAutoscaling().GetMaxNodeCount())
+	}
+}

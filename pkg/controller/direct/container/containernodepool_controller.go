@@ -359,6 +359,9 @@ func (a *nodePoolAdapter) Update(ctx context.Context, updateOp *directbase.Updat
 	structuredreporting.ReportDiff(ctx, diffRes.Diff)
 
 	mergedDesired := diffRes.MergedDesired
+	if err := a.normalizeNodePool(ctx, mergedDesired); err != nil {
+		return err
+	}
 	updateAutoscaling := diffRes.HasPathWithPrefix("autoscaling")
 	updateManagement := diffRes.HasPathWithPrefix("management")
 	updateNodeCount := diffRes.HasPathWithPrefix("initial_node_count")
